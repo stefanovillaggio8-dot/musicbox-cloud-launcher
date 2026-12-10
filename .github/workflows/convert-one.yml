@@ -1,0 +1,95 @@
+name: Music Box scheduled launcher
+run-name: "Music Box launcher: ${{ inputs.origin }}"
+on:
+  workflow_dispatch:
+    inputs:
+      origin:
+        type: choice
+        options: [cloudflare-cron, identity-check]
+        required: true
+permissions: {}
+concurrency:
+  group: musicbox-isolated-launcher
+  cancel-in-progress: false
+jobs:
+  serve-one:
+    if: >-
+      github.repository == 'stefanovillaggio8-dot/musicbox-cloud-launcher' &&
+      github.repository_id == '1491972263' &&
+      github.repository_owner_id == '329139919' &&
+      github.ref == 'refs/heads/main' &&
+      github.event.repository.private == false &&
+      github.event.repository.visibility == 'public'
+    environment: musicbox-licensed-cloud
+    timeout-minutes: 5
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Read signed hosted identity without contacting Music Box
+        shell: bash
+        run: |
+          set -eu
+          node --input-type=module <<'JS'
+          const u=new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL);
+          if(u.protocol!=="https:"||u.port||u.username||u.password||u.hash||
+             !/^(?:[a-z0-9-]+\.)*actions\.githubusercontent\.com$/.test(u.hostname))
+            throw Error("Unexpected GitHub OIDC endpoint");
+          u.searchParams.set("audience","musicbox-licensed-cloud-v1");
+          const response=await fetch(u,{redirect:"error",cache:"no-store",
+            headers:{authorization:"Bearer "+process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN},signal:AbortSignal.timeout(6000)});
+          if(!response.ok)throw Error("GitHub OIDC unavailable");
+          const {value}=await response.json();
+          if(!/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(value))throw Error("Invalid OIDC envelope");
+          const c=JSON.parse(Buffer.from(value.split(".")[1],"base64url"));
+          if(c.repository_id!=="1491972263"||c.repository_owner_id!=="329139919"||
+             c.ref!=="refs/heads/main"||c.event_name!=="workflow_dispatch"||
+             c.environment!=="musicbox-licensed-cloud"||c.repository_visibility!=="public"||
+             c.runner_environment!=="github-hosted"||
+             c.workflow_ref!=="stefanovillaggio8-dot/musicbox-cloud-launcher/.github/workflows/convert-one.yml@refs/heads/main"||
+             c.sub!=="repo:stefanovillaggio8-dot@329139919/musicbox-cloud-launcher@1491972263:environment:musicbox-licensed-cloud"||
+             !/^\d+$/.test(c.actor_id)||c.sha!==c.workflow_sha||!/^[a-f0-9]{40}$/.test(c.workflow_sha))
+            throw Error("Isolated OIDC identity does not match the reviewed contract");
+          console.log(JSON.stringify({kind:"musicbox-isolated-identity-v1",repo:c.repository_id,owner:c.repository_owner_id,
+            actor:c.actor_id,workflowSha:c.workflow_sha,hosted:true}));
+          JS
+      - name: Check media tools
+        shell: bash
+        run: |
+          set -eu
+          if [[ ! -x /usr/bin/ffmpeg || ! -x /usr/bin/ffprobe ]]; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install --no-install-recommends ffmpeg
+          fi
+          test -x /usr/bin/ffmpeg && test -x /usr/bin/ffprobe
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        if: inputs.origin == 'cloudflare-cron' && vars.MUSICBOX_CRON_LAUNCHER_ENABLED == 'true'
+        with:
+          repository: stefanovillaggio8-dot/music-box
+          ref: 35fdfdcf2779bfbdf9c3ae3b682414ecb7aee85c
+          sparse-checkout: cloud/musicbox-sync
+          persist-credentials: false
+          path: pinned-runner
+      - name: Process one qualified recording
+        if: inputs.origin == 'cloudflare-cron' && vars.MUSICBOX_CRON_LAUNCHER_ENABLED == 'true'
+        shell: bash
+        env:
+          MUSICBOX_CLOUD_PROFILE: Ste
+        run: |
+          set -eu
+          node --input-type=module <<'JS'
+          import fs from "node:fs";
+          import {createHash} from "node:crypto";
+          const file="pinned-runner/cloud/musicbox-sync/github-cloud-runner.mjs";
+          const bytes=fs.readFileSync(file);
+          const hash=createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex");
+          if(hash!=="eb6aaa92db2354698bd753a64379e57c04289fdd")throw Error("Pinned runtime adapter does not match");
+          const before='env.GITHUB_REPOSITORY!=="stefanovillaggio8-dot/music-box"';
+          const after='env.GITHUB_REPOSITORY!=="stefanovillaggio8-dot/musicbox-cloud-launcher"';
+          const text=bytes.toString("utf8");
+          if(text.split(before).length!==2)throw Error("Pinned runtime adapter expected exactly one host guard");
+          fs.writeFileSync(file,text.replace(before,after));
+          JS
+          working=$(mktemp -d "${RUNNER_TEMP}/musicbox-import.XXXXXXXX")
+          node pinned-runner/cloud/musicbox-sync/runner.mjs "$working/context.json" --cloud-oidc-once

@@ -67,7 +67,7 @@ jobs:
         if: inputs.origin == 'cloudflare-cron' && vars.MUSICBOX_CRON_LAUNCHER_ENABLED == 'true'
         with:
           repository: stefanovillaggio8-dot/music-box
-          ref: 35fdfdcf2779bfbdf9c3ae3b682414ecb7aee85c
+          ref: 6cccca692f4c5bcdc0f56154d5a82c1938cbc65b
           sparse-checkout: cloud/musicbox-sync
           persist-credentials: false
           path: pinned-runner

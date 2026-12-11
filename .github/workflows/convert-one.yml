@@ -67,7 +67,7 @@ jobs:
         if: inputs.origin == 'cloudflare-cron' && vars.MUSICBOX_CRON_LAUNCHER_ENABLED == 'true'
         with:
           repository: stefanovillaggio8-dot/music-box
-          ref: 6cccca692f4c5bcdc0f56154d5a82c1938cbc65b
+          ref: 84881150d43e455eae48956f3b17cacec9fcac3c
           sparse-checkout: cloud/musicbox-sync
           persist-credentials: false
           path: pinned-runner
@@ -84,7 +84,7 @@ jobs:
           const file="pinned-runner/cloud/musicbox-sync/github-cloud-runner.mjs";
           const bytes=fs.readFileSync(file);
           const hash=createHash("sha1").update("blob "+bytes.length+"\0").update(bytes).digest("hex");
-          if(hash!=="eb6aaa92db2354698bd753a64379e57c04289fdd")throw Error("Pinned runtime adapter does not match");
+          if(hash!=="21a051f43a09d29da12ab38232dc95dd53e6bc19")throw Error("Pinned runtime adapter does not match");
           const before='env.GITHUB_REPOSITORY!=="stefanovillaggio8-dot/music-box"';
           const after='env.GITHUB_REPOSITORY!=="stefanovillaggio8-dot/musicbox-cloud-launcher"';
           const text=bytes.toString("utf8");

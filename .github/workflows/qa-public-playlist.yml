@@ -30,34 +30,45 @@ jobs:
               print(json.dumps({'embed_error':type(e).__name__}))
           with sync_playwright() as p:
               browser = p.chromium.launch()
-              page = browser.new_page()
+              page = browser.new_page(viewport={'width':1280,'height':900})
               try:
                   response = page.goto(url,wait_until='domcontentloaded',timeout=20000)
                   page.wait_for_timeout(5000)
                   rows = page.locator('[data-testid="tracklist-row"]')
                   indices = set()
                   stopped = 'diagnostic_limit'
-                  # Observe only the ordinary public interface as a signed-out visitor.
-                  for step in range(12):
+                  stalls = 0
+                  observations = []
+                  for step in range(18):
                       if page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count():
                           stopped = 'authentication_prompt'
                           break
-                      visible = rows.evaluate_all("(els) => els.filter(e => {const r=e.getBoundingClientRect();return r.width>0 && r.height>0 && r.top>=0 && r.bottom<=innerHeight}).map(e=>e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex=\"1\"]')?.textContent?.trim()||'')")
-                      indices.update(int(v) for v in visible if v and v.isdigit())
+                      # Observe actual rendered rows and the scrollable public panel only.
+                      state = rows.evaluate_all("""els => {
+                        const visible = els.map(e=>({e,r:e.getBoundingClientRect()})).filter(({r})=>r.width>0&&r.height>0&&r.top>110&&r.bottom<innerHeight-100);
+                        const list = visible.map(({e})=>e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'');
+                        const m=visible[Math.floor(visible.length/2)];
+                        let a=m?.e?.parentElement;
+                        while(a && !(a.scrollHeight>a.clientHeight+10 && /auto|scroll/.test(getComputedStyle(a).overflowY))) a=a.parentElement;
+                        return {list,x:m?m.r.left+m.r.width/2:null,y:m?m.r.top+m.r.height/2:null,scroll:a?Math.round(a.scrollTop):null,max:a?Math.round(a.scrollHeight-a.clientHeight):null};
+                      }""")
+                      prior=len(indices)
+                      indices.update(int(v) for v in state['list'] if v and v.isdigit())
+                      observations.append({'step':step,'positions':len(indices),'scroll':state['scroll'],'max':state['max']})
                       if len(indices)>100:
                           stopped='more_than_100_visible_positions'
                           break
-                      if not visible:
-                          stopped='no_visible_indexed_rows'
+                      if state['x'] is None:
+                          stopped='no_visible_rows'
                           break
-                      rect=rows.first.bounding_box()
-                      if not rect:
-                          stopped='no_scroll_target'
+                      stalls=stalls+1 if len(indices)==prior else 0
+                      if stalls>=3:
+                          stopped='no_visible_progress'
                           break
-                      page.mouse.move(rect['x']+min(50,rect['width']/2), min(650, max(50,rect['y']+100)))
-                      page.mouse.wheel(0,600)
-                      page.wait_for_timeout(650)
-                  print(json.dumps({'page_http':response.status if response else None,'unique_visible_indices':len(indices),'min_index':min(indices) if indices else None,'max_index':max(indices) if indices else None,'stop_reason':stopped,'complete':False}))
+                      page.mouse.move(state['x'],state['y'])
+                      page.mouse.wheel(0,420)
+                      page.wait_for_timeout(900)
+                  print(json.dumps({'page_http':response.status if response else None,'unique_visible_indices':len(indices),'min_index':min(indices) if indices else None,'max_index':max(indices) if indices else None,'stop_reason':stopped,'complete':False,'observations':observations}))
                   # No credentials, private requests, stealth, or login-wall circumvention.
                   # Counts only; no track names, tokens, cookies, or response bodies retained.
               except Exception as e:

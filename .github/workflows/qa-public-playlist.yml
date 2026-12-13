@@ -72,8 +72,17 @@ jobs:
                           const artists=artistLinks.map(a=>clean(a.innerText)).filter(Boolean);
                           const artistIds=artistLinks.map(a=>a.getAttribute('href')?.split(/[?#]/)[0]||'');
                           const album=links.find(a=>/^\\/album\\//.test(a.getAttribute('href')||''));
+                          const cells=Array.from(e.querySelectorAll('[role="gridcell"]')).filter(x=>inside(x,r));
+                          const titleCell=track?.closest('[role="gridcell"]');
+                          const title=clean(track?.innerText);
+                          const titleLines=(titleCell?.innerText||'').split('\\n').map(clean).filter(Boolean);
+                          const lastCell=cells[cells.length-1];
+                          const timeText=clean(lastCell?.innerText);
                           const duration=(e.innerText||'').split('\\n').map(clean).filter(t=>/^\\d{1,3}:[0-5]\\d$/.test(t));
-                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title:clean(track?.innerText),artists,artistIds,album:clean(album?.innerText),duration:duration.length===1?duration[0]:'',artistLinkCount:artistLinks.length,durationCandidates:duration.length,explicitUnavailable:/\\b(?:unavailable|not available)\\b/i.test(e.innerText||''),artistAreaClipped:artistLinks.some(a=>a.scrollWidth>a.clientWidth+2)};
+                          const columnDuration=/^\\d{1,3}:[0-5]\\d$/.test(timeText)&&lastCell!==titleCell?timeText:'';
+                          // Never guess artist identity from a generic line of text.
+                          // Report only structure for diagnosis, not track or artist strings.
+                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title,artists,artistIds,album:clean(album?.innerText),duration:columnDuration||(duration.length===1?duration[0]:''),artistLinkCount:artistLinks.length,durationCandidates:duration.length,explicitUnavailable:/\\b(?:unavailable|not available)\\b/i.test(e.innerText||''),artistAreaClipped:artistLinks.some(a=>a.scrollWidth>a.clientWidth+2),titleCellLineCount:titleLines.length,cellCount:cells.length,columnDurationPresent:!!columnDuration,titleCellPresent:!!titleCell};
                         });
                         const m=visible[Math.floor(visible.length/2)];
                         let a=m?.e?.parentElement;
@@ -89,7 +98,7 @@ jobs:
                           if row['duration']: durations.add(i)
                           key=(row['id'],row['title'],tuple(row['artists']),tuple(row['artistIds']))
                           if not all(key) or not row['duration']:
-                              row_diagnostics.setdefault(i,[]).append({'track_id_present':bool(row['id']),'title_present':bool(row['title']),'artist_links':row['artistLinkCount'],'artist_names':len(row['artists']),'duration_candidates':row['durationCandidates'],'explicit_unavailable_text':row['explicitUnavailable'],'artist_area_clipped':row['artistAreaClipped']})
+                              row_diagnostics.setdefault(i,[]).append({'track_id_present':bool(row['id']),'title_present':bool(row['title']),'artist_links':row['artistLinkCount'],'artist_names':len(row['artists']),'duration_candidates':row['durationCandidates'],'explicit_unavailable_text':row['explicitUnavailable'],'artist_area_clipped':row['artistAreaClipped'],'title_cell_line_count':row['titleCellLineCount'],'cell_count':row['cellCount'],'column_duration_present':row['columnDurationPresent'],'title_cell_present':row['titleCellPresent']})
                           if not all(key): missing_metadata.add(i)
                           else: missing_metadata.discard(i)
                           if i in seen and seen[i]!=key and all(seen[i]) and all(key):
@@ -120,7 +129,7 @@ jobs:
                   missing_count=(public_total-len(set(seen)&set(range(1,public_total+1)))) if public_total else None
                   metadata_count=sum(all(v) for v in seen.values())
                   incomplete={str(i):row_diagnostics.get(i,[])[:5] for i,k in seen.items() if not all(k) or i not in durations}
-                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'album_rows':len(albums),'duration_rows':len(durations),'incomplete_rows':incomplete,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total),'revision_proof':False,'observations':observations}))
+                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'album_rows':len(albums),'duration_rows':len(durations),'incomplete_rows':incomplete,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total and len(albums)==public_total and len(durations)==public_total),'revision_proof':False,'observations':observations}))
                   # No credentials, private requests, stealth, or login-wall circumvention.
                   # Counts only; no track names, tokens, cookies, or response bodies retained.
               except Exception as e:

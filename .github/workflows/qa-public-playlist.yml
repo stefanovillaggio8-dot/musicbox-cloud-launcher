@@ -30,7 +30,7 @@ jobs:
               print(json.dumps({'embed_error':type(e).__name__}))
           with sync_playwright() as p:
               browser = p.chromium.launch()
-              page = browser.new_page(viewport={'width':1280,'height':900})
+              page = browser.new_page(viewport={'width':1600,'height':1100})
               try:
                   response = page.goto(url,wait_until='domcontentloaded',timeout=20000)
                   page.wait_for_timeout(5000)
@@ -54,18 +54,25 @@ jobs:
                   initial_totals=reported_totals()
                   public_total=initial_totals[0] if len(initial_totals)==1 else None
                   differences={}
+                  albums=set()
+                  durations=set()
                   for step in range(220):
                       if page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count():
                           stopped = 'authentication_prompt'
                           break
                       state = rows.evaluate_all("""els => {
-                        const visible = els.map(e=>({e,r:e.getBoundingClientRect()})).filter(({r})=>r.width>0&&r.height>0&&r.top>110&&r.bottom<innerHeight-100);
-                        const isVisible = e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>110&&r.bottom<innerHeight-100;};
-                        const list = visible.map(({e})=>{
-                          const links=Array.from(e.querySelectorAll('a[href]')).filter(isVisible);
+                        const visible = els.map(e=>({e,r:e.getBoundingClientRect()})).filter(({r})=>r.width>0&&r.height>0&&r.top>180&&r.bottom<innerHeight-150);
+                        const inside=(a,r)=>{const b=a.getBoundingClientRect(),s=getComputedStyle(a);return b.width>0&&b.height>0&&b.top>=r.top-1&&b.bottom<=r.bottom+1&&b.left>=0&&b.right<=innerWidth&&s.visibility==='visible'};
+                        const clean=s=>(s||'').normalize('NFC').trim().replace(/\\s+/gu,' ');
+                        const list = visible.map(({e,r})=>{
+                          const links=Array.from(e.querySelectorAll('a[href]')).filter(a=>inside(a,r));
                           const track=links.find(a=>/^\\/track\\/[A-Za-z0-9]{22}(?:[?/#]|$)/.test(a.getAttribute('href')||''));
-                          const artists=links.filter(a=>/^\\/artist\\//.test(a.getAttribute('href')||'')).map(a=>a.textContent.trim()).filter(Boolean);
-                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title:track?.textContent?.trim()||'',artists};
+                          const artistLinks=links.filter(a=>/^\\/artist\\//.test(a.getAttribute('href')||''));
+                          const artists=artistLinks.map(a=>clean(a.innerText)).filter(Boolean);
+                          const artistIds=artistLinks.map(a=>a.getAttribute('href')?.split(/[?#]/)[0]||'');
+                          const album=links.find(a=>/^\\/album\\//.test(a.getAttribute('href')||''));
+                          const duration=(e.innerText||'').split('\\n').map(clean).filter(t=>/^\\d{1,3}:[0-5]\\d$/.test(t));
+                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title:clean(track?.innerText),artists,artistIds,album:clean(album?.innerText),duration:duration.length===1?duration[0]:''};
                         });
                         const m=visible[Math.floor(visible.length/2)];
                         let a=m?.e?.parentElement;
@@ -77,12 +84,14 @@ jobs:
                           v=row['position']
                           if not v or not v.isdigit(): continue
                           i=int(v)
-                          key=(row['id'],row['title'],tuple(row['artists']))
+                          if row['album']: albums.add(i)
+                          if row['duration']: durations.add(i)
+                          key=(row['id'],row['title'],tuple(row['artists']),tuple(row['artistIds']))
                           if not all(key): missing_metadata.add(i)
                           else: missing_metadata.discard(i)
                           if i in seen and seen[i]!=key and all(seen[i]) and all(key):
                               conflicts.add(i)
-                              differences.setdefault(i,set()).update(name for name,old,new in zip(('id','title','artists'),seen[i],key) if old!=new)
+                              differences.setdefault(i,set()).update(name for name,old,new in zip(('id','title','artists','artistIds'),seen[i],key) if old!=new)
                           if i not in seen or all(key): seen[i]=key
                       if step%25==0: observations.append({'step':step,'positions':len(seen),'metadata_rows':sum(all(v) for v in seen.values()),'scroll':state['scroll'],'max':state['max']})
                       if public_total and len(seen)>=public_total and set(seen)==set(range(1,public_total+1)):
@@ -107,7 +116,7 @@ jobs:
                       end_totals=reported_totals()
                   missing_count=(public_total-len(set(seen)&set(range(1,public_total+1)))) if public_total else None
                   metadata_count=sum(all(v) for v in seen.values())
-                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total),'revision_proof':False,'observations':observations}))
+                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'album_rows':len(albums),'duration_rows':len(durations),'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total),'revision_proof':False,'observations':observations}))
                   # No credentials, private requests, stealth, or login-wall circumvention.
                   # Counts only; no track names, tokens, cookies, or response bodies retained.
               except Exception as e:

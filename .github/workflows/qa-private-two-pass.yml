@@ -1,0 +1,243 @@
+name: Private target - two independent readings QA
+on:
+  push:
+    branches: ['qa/public-playlist-access-20261213']
+    paths: ['.github/workflows/qa-private-two-pass.yml']
+permissions: {}
+jobs:
+  verify-public-metadata:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - name: Check target configuration
+        env:
+          MB_PUBLIC_PLAYLIST_URL: ${{ secrets.MB_QA_PUBLIC_PLAYLIST_URL }}
+        run: test -n "$MB_PUBLIC_PLAYLIST_URL"
+      - name: Prepare standard browser
+        run: |
+          python -m pip install --quiet playwright==1.51.0
+          python -m playwright install chromium
+      - name: Compare two independent readings without saving metadata
+        env:
+          MB_PUBLIC_PLAYLIST_URL: ${{ secrets.MB_QA_PUBLIC_PLAYLIST_URL }}
+        run: |
+          set -eu
+          umask 077
+          d="$(mktemp -d)"
+          trap 'rm -rf "$d"' EXIT
+          cd "$d"
+          cat > playlist-public-verification.mjs <<'JS'
+          // QA only. No network, credentials, audio or publication.
+          // Two matching reads do not prove an immutable Spotify revision. Public duration has seconds precision only.
+          function normalizeText(value,max) {
+            if(typeof value!=="string") throw Error("missing text");
+            const s=value.normalize("NFC").replace(/\s+/gu," ").trim();
+            if(!s||s.length>max) throw Error("invalid text");
+            return s;
+          }
+          
+          function validateUiPass(scan) {
+            if(!scan||!Number.isInteger(scan.initialTotal)||scan.initialTotal<1||scan.initialTotal>2200||scan.finalTotal!==scan.initialTotal) throw Error("unverified or changed total");
+            if(typeof scan.playlistId!=="string"||!/^[A-Za-z0-9]{22}$/.test(scan.playlistId)) throw Error("invalid playlist identity");
+            if(scan.stoppedAtAuthentication===true||scan.stopReason!=="reported_total_reached") throw Error("incomplete public read");
+            if(!Array.isArray(scan.rows)||scan.rows.length>44000) throw Error("invalid observations");
+            const title=normalizeText(scan.title,180),seen=new Map();
+            for(const raw of scan.rows) {
+              if(!raw||!Number.isInteger(raw.position)||raw.position<1||raw.position>scan.initialTotal) throw Error("invalid position");
+              let row;
+              if(raw.unavailable===true) {
+                if(raw.explicitUnavailable!==true) throw Error("unverified unavailable position");
+                row={position:raw.position,unavailable:true};
+              } else {
+                const id=typeof raw.id==="string"?raw.id.replace(/^\/track\//,""):"";
+                if(!/^[A-Za-z0-9]{22}$/.test(id)) throw Error("invalid track identity");
+                if(!Array.isArray(raw.artists)||raw.artists.length<1||raw.artists.length>12) throw Error("missing artists");
+                const album=normalizeText(raw.album,160);
+                // The public page shows whole seconds, not the exact millisecond duration.
+                const duration=typeof raw.duration==="string"?/^(\d{1,3}):([0-5]\d)$/.exec(raw.duration.trim()):null;
+                if(!duration) throw Error("missing or ambiguous duration");
+                const durationMs=(Number(duration[1])*60+Number(duration[2]))*1000;
+                if(durationMs<1000||durationMs>36000000) throw Error("invalid duration");
+                const artists=raw.artists.map(a=>normalizeText(a,80));
+                const artistCreditSource=raw.artistCreditSource==="displayed-text"?"displayed-text":"linked-or-unverified";
+                const artistIds=Array.isArray(raw.artistIds)?raw.artistIds.map(s=>typeof s==="string"?s.replace(/^\/artist\//,""):""):[];
+                if(artistIds.some(s=>!/^[A-Za-z0-9]{22}$/.test(s))) throw Error("invalid artist identity");
+                if(artistCreditSource==="displayed-text" && (artistIds.length||artists.length!==1)) throw Error("invalid unlinked credit");
+                if(artistIds.length&&artistIds.length!==artists.length) throw Error("artist credit mismatch");
+                row={position:raw.position,id,title:normalizeText(raw.title,180),artists,artistIds,artistCreditSource,album,durationMs,durationPrecision:"displayed-seconds"};
+              }
+              const previous=seen.get(raw.position);
+              if(previous&&JSON.stringify(previous)!==JSON.stringify(row)) throw Error("conflicting observation");
+              seen.set(raw.position,row);
+            }
+            if(seen.size!==scan.initialTotal) throw Error("missing positions");
+            const rows=Array.from({length:scan.initialTotal},(_,i)=>seen.get(i+1));
+            if(rows.some(r=>!r)) throw Error("non-contiguous positions");
+            return {playlistId:scan.playlistId,title,total:scan.initialTotal,rows};
+          }
+          
+          function verifyUiPair(first,second) {
+            const a=validateUiPass(first), b=validateUiPass(second);
+            if(JSON.stringify(a)!==JSON.stringify(b)) throw Error("public reads disagree");
+            return {...a,verification:"two-pass-public-ui-agreement",immutableRevisionProven:false,publicationAuthorized:false};
+          }
+          
+          function makeQaImportPlan(first,second) {
+            const result=verifyUiPair(first,second);
+            const tracks=result.rows.map(row=>row.unavailable?{position:row.position,unavailable:true}:{...row,url:"https://open.spotify.com/track/"+row.id,isrc:"",cover:""});
+            return {kind:"playlist",id:result.playlistId,url:"https://open.spotify.com/playlist/"+result.playlistId,title:result.title,total:result.total,tracks,verification:result.verification,immutableRevisionProven:false,publicationAuthorized:false,qaOnly:true};
+          }
+          
+          export { validateUiPass, verifyUiPair, makeQaImportPlan };
+          JS
+          cat > public-playlist-qa-reader.py <<'PY'
+          """QA only: two ordinary public-page reads, private temporary import plan.
+          No credentials, protected interfaces, media access, production queue or publication.
+          Run only within the applicable authorization and a confirmed zero-cost runtime.
+          """
+          import json, os, re, subprocess, tempfile
+          from pathlib import Path
+          from urllib.parse import urlparse
+          from playwright.sync_api import sync_playwright
+          
+          ROW_READER = """els => {
+                        const visible = els.map(e=>({e,r:e.getBoundingClientRect()})).filter(({r})=>r.width>0&&r.height>0&&r.top>180&&r.bottom<innerHeight-150);
+                        const inside=(a,r)=>{const b=a.getBoundingClientRect(),s=getComputedStyle(a);return b.width>0&&b.height>0&&b.top>=r.top-1&&b.bottom<=r.bottom+1&&b.left>=0&&b.right<=innerWidth&&s.visibility==='visible'};
+                        const clean=s=>(s||'').normalize('NFC').trim().replace(/\\s+/gu,' ');
+                        const list = visible.map(({e,r})=>{
+                          const links=Array.from(e.querySelectorAll('a[href]')).filter(a=>inside(a,r));
+                          const track=links.find(a=>/^\\/track\\/[A-Za-z0-9]{22}(?:[?/#]|$)/.test(a.getAttribute('href')||''));
+                          const artistLinks=links.filter(a=>/^\\/artist\\//.test(a.getAttribute('href')||''));
+                          const artists=artistLinks.map(a=>clean(a.innerText)).filter(Boolean);
+                          const artistIds=artistLinks.map(a=>a.getAttribute('href')?.split(/[?#]/)[0]||'');
+                          const album=links.find(a=>/^\\/album\\//.test(a.getAttribute('href')||''));
+                          const cells=Array.from(e.querySelectorAll('[role="gridcell"]')).filter(x=>inside(x,r));
+                          const titleCell=track?.closest('[role="gridcell"]');
+                          const title=clean(track?.innerText);
+                          const titleLines=(titleCell?.innerText||'').split('\\n').map(clean).filter(Boolean);
+                          // A row may show an unlinked credit. Preserve its exact displayed
+                          // text separately, without inventing an artist ID or splitting names.
+                          const unlinkedCredit=artistLinks.length===0&&titleLines.length===2&&titleLines[0]===title&&titleLines[1]!==title?titleLines[1]:'';
+          
+                          const lastCell=cells[cells.length-1];
+                          const timeText=clean(lastCell?.innerText);
+                          const duration=(e.innerText||'').split('\\n').map(clean).filter(t=>/^\\d{1,3}:[0-5]\\d$/.test(t));
+                          const columnDuration=/^\\d{1,3}:[0-5]\\d$/.test(timeText)&&lastCell!==titleCell?timeText:'';
+                          // Never guess artist identity from a generic line of text.
+                          // Report only structure for diagnosis, not track or artist strings.
+                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title,artists,artistIds,unlinkedCredit,album:clean(album?.innerText),duration:columnDuration||(duration.length===1?duration[0]:''),artistLinkCount:artistLinks.length,durationCandidates:duration.length,explicitUnavailable:/\\b(?:unavailable|not available)\\b/i.test(e.innerText||''),artistAreaClipped:artistLinks.some(a=>a.scrollWidth>a.clientWidth+2),titleCellLineCount:titleLines.length,cellCount:cells.length,columnDurationPresent:!!columnDuration,titleCellPresent:!!titleCell};
+                        });
+                        const m=visible[Math.floor(visible.length/2)];
+                        let a=m?.e?.parentElement;
+                        while(a && !(a.scrollHeight>a.clientHeight+10 && /auto|scroll/.test(getComputedStyle(a).overflowY))) a=a.parentElement;
+                        return {list,x:m?m.r.left+m.r.width/2:null,y:m?m.r.top+m.r.height/2:null,scroll:a?Math.round(a.scrollTop):null,max:a?Math.round(a.scrollHeight-a.clientHeight):null};
+                      }"""
+          
+          def public_identity(page, target):
+              u=urlparse(page.url)
+              if u.scheme!='https' or u.netloc!='open.spotify.com' or u.path.rstrip('/')!=urlparse(target).path:
+                  raise RuntimeError('unexpected public page')
+          
+          def blocked(page):
+              return bool(page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count())
+          
+          def header(page,target):
+              public_identity(page,target)
+              if blocked(page):
+                  raise RuntimeError('authentication required')
+              headings=[x.strip() for x in page.locator('main h1:visible').all_text_contents() if x.strip()]
+              candidates=page.locator('main').evaluate_all("""els => els.flatMap(m => Array.from(m.querySelectorAll('span,p,div')).filter(e => {const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=0&&r.bottom<=innerHeight&&e.textContent.length<120}).map(e=>e.innerText||''))""")
+              totals=set()
+              for t in candidates:
+                  for m in re.finditer(r'\b(\d[\d,.]*)\s+songs?\b',t,re.I):
+                      totals.add(int(re.sub(r'\D','',m.group(1))))
+              if len(headings)!=1 or len(totals)!=1:
+                  raise RuntimeError('ambiguous public header')
+              total=totals.pop()
+              if not 1<=total<=2200:
+                  raise RuntimeError('unsupported total')
+              return headings[0],total
+          
+          def read_once(browser,target):
+              context=browser.new_context(viewport={'width':1600,'height':1100})
+              try:
+                  page=context.new_page()
+                  response=page.goto(target,wait_until='domcontentloaded',timeout=20000)
+                  if not response or response.status!=200:
+                      raise RuntimeError('public page unavailable')
+                  page.wait_for_timeout(5000)
+                  title,total=header(page,target)
+                  rows=page.locator('[data-testid="tracklist-row"]')
+                  seen=set()
+                  records=[]
+                  stalls=0
+                  for _ in range(330):
+                      public_identity(page,target)
+                      if blocked(page):
+                          raise RuntimeError('authentication required')
+                      state=rows.evaluate_all(ROW_READER)
+                      before=len(seen)
+                      for raw in state['list']:
+                          v=raw['position']
+                          if not v or not v.isdigit():
+                              continue
+                          i=int(v)
+                          if i<1 or i>total:
+                              raise RuntimeError('invalid visible position')
+                          if not (raw['id'] and raw['title'] and raw['album'] and raw['duration']):
+                              continue
+                          credit=raw['unlinkedCredit']
+                          if not raw['artists'] and not credit:
+                              continue
+                          record={'position':i,'id':raw['id'],'title':raw['title'],'artists':raw['artists'] or [credit],'artistIds':raw['artistIds'],'artistCreditSource':'linked' if raw['artists'] else 'displayed-text','album':raw['album'],'duration':raw['duration']}
+                          records.append(record)
+                          seen.add(i)
+                      if seen==set(range(1,total+1)):
+                          break
+                      stalls=stalls+1 if len(seen)==before else 0
+                      if state['x'] is None or stalls>=3:
+                          raise RuntimeError('incomplete visible read')
+                      page.mouse.move(state['x'],state['y'])
+                      page.mouse.wheel(0,420)
+                      page.wait_for_timeout(650)
+                  if seen!=set(range(1,total+1)):
+                      raise RuntimeError('incomplete positions')
+                  page.reload(wait_until='domcontentloaded',timeout=20000)
+                  page.wait_for_timeout(5000)
+                  final_title,final_total=header(page,target)
+                  if title!=final_title or total!=final_total:
+                      raise RuntimeError('public header changed')
+                  return {'playlistId':urlparse(target).path.rsplit('/',1)[1],'title':title,'initialTotal':total,'finalTotal':final_total,'stopReason':'reported_total_reached','rows':records}
+              finally:
+                  context.close()
+          
+          def main():
+              raw=os.environ.get('MB_PUBLIC_PLAYLIST_URL','').strip()
+              u=urlparse(raw)
+              if u.scheme!='https' or u.netloc!='open.spotify.com' or not re.fullmatch(r'/playlist/[A-Za-z0-9]{22}/?',u.path):
+                  raise RuntimeError('direct public Spotify playlist required')
+              target='https://open.spotify.com'+u.path.rstrip('/')
+              with sync_playwright() as p:
+                  browser=p.chromium.launch()
+                  try:
+                      first=read_once(browser,target)
+                      second=read_once(browser,target)
+                  finally:
+                      browser.close()
+              # Existing validator compares all positions and fields, not just totals.
+              js="import fs from 'node:fs'; import {makeQaImportPlan} from './playlist-public-verification.mjs'; const [a,b]=JSON.parse(fs.readFileSync(0,'utf8')); process.stdout.write(JSON.stringify(makeQaImportPlan(a,b)));"
+              result=subprocess.run(['node','--input-type=module','-e',js],cwd=Path(__file__).resolve().parent,input=json.dumps([first,second]),text=True,capture_output=True,timeout=15,check=True)
+              plan=json.loads(result.stdout)
+              if not plan.get('qaOnly') or plan.get('publicationAuthorized') is not False:
+                  raise RuntimeError('unsafe plan')
+              print(json.dumps({'qa_plan_created':True,'positions':plan['total'],'two_reads_agree':True,'immutable_revision_proven':False,'publication_authorized':False,'stored_or_published':False}))
+          
+          if __name__=='__main__':
+              try:
+                  main()
+              except Exception as exc:
+                  # Do not log exception details containing target or metadata.
+                  print(json.dumps({'qa_plan_created':False,'error_type':type(exc).__name__}))
+                  raise SystemExit(1)
+          PY
+          python public-playlist-qa-reader.py

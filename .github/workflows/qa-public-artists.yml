@@ -1,0 +1,85 @@
+name: Public artist metadata diagnostic
+on:
+  push:
+    branches: ['qa/public-playlist-access-20261213']
+    paths: ['.github/workflows/qa-public-artists.yml']
+permissions: {}
+jobs:
+  public-artist-check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Install ordinary browser
+        run: |
+          python -m pip install --quiet playwright==1.51.0
+          python -m playwright install chromium
+      - name: Re-observe the two disputed positions on the public test fixture
+        run: |
+          python - <<'PY'
+          import json, re
+          from playwright.sync_api import sync_playwright
+          url='https://open.spotify.com/playlist/5VAiK705RGhocNFGWW6iTT'
+          with sync_playwright() as p:
+              browser=p.chromium.launch()
+              page=browser.new_page(viewport={'width':1280,'height':1200})
+              try:
+                  page.goto(url,wait_until='domcontentloaded',timeout=20000)
+                  page.wait_for_timeout(5000)
+                  rows=page.locator('[data-testid="tracklist-row"]')
+                  def blocked():
+                      return bool(page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count())
+                  def observe():
+                      return rows.evaluate_all("""els => {
+                        const visible=els.map(e=>({e,r:e.getBoundingClientRect()})).filter(({r})=>r.width>0&&r.height>0&&r.top>110&&r.bottom<innerHeight-100);
+                        const inside=(a,r)=>{const b=a.getBoundingClientRect(),s=getComputedStyle(a);return b.width>0&&b.height>0&&b.top>=r.top-1&&b.bottom<=r.bottom+1&&b.left>=0&&b.right<=innerWidth&&s.visibility==='visible'};
+                        const data=visible.map(({e,r})=>{
+                          const links=Array.from(e.querySelectorAll('a[href]')).filter(a=>inside(a,r));
+                          const track=links.find(a=>/^\\/track\\/[A-Za-z0-9]{22}(?:[?/#]|$)/.test(a.getAttribute('href')||''));
+                          const artistLinks=links.filter(a=>/^\\/artist\\//.test(a.getAttribute('href')||''));
+                          const artistText=artistLinks.map(a=>a.innerText.normalize('NFC').trim().replace(/\\s+/gu,' ')).filter(Boolean);
+                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title:track?.innerText?.trim()||'',artistText,artistIds:artistLinks.map(a=>a.getAttribute('href')?.split(/[?#]/)[0]||'')};
+                        });
+                        const m=visible[Math.floor(visible.length/2)];
+                        return {data,x:m?m.r.left+m.r.width/2:null,y:m?m.r.top+m.r.height/2:null};
+                      }""")
+                  reports=[]
+                  for target in [223,1213]:
+                      seen=[]
+                      stopped='navigation_limit'
+                      for _ in range(32):
+                          if blocked():
+                              stopped='authentication_prompt'
+                              break
+                          s=observe()
+                          valid=[r for r in s['data'] if r['position'].isdigit()]
+                          if not valid or s['x'] is None:
+                              stopped='no_visible_rows'
+                              break
+                          mid=int(valid[len(valid)//2]['position'])
+                          hit=next((r for r in valid if int(r['position'])==target),None)
+                          if hit:
+                              # Re-read the same visible row after ordinary rendering settles.
+                              for j in range(5):
+                                  if blocked():
+                                      stopped='authentication_prompt'
+                                      break
+                                  state=observe()
+                                  row=next((r for r in state['data'] if r['position']==str(target)),None)
+                                  if row and row['id'] and row['title'] and row['artistText']:
+                                      seen.append((row['id'],row['title'],tuple(row['artistText']),tuple(row['artistIds'])))
+                                  page.wait_for_timeout(250)
+                              if stopped!='authentication_prompt':
+                                  stopped='target_observed'
+                              break
+                          page.mouse.move(s['x'],s['y'])
+                          delta=max(-7000,min(7000,(target-mid)*56))
+                          page.mouse.wheel(0,delta or 56)
+                          page.wait_for_timeout(700)
+                      reports.append({'position':target,'observations':len(seen),'distinct_track_ids':len({v[0] for v in seen}),'distinct_titles':len({v[1] for v in seen}),'distinct_artist_text_lists':len({v[2] for v in seen}),'distinct_artist_id_lists':len({v[3] for v in seen}),'artist_counts':sorted({len(v[2]) for v in seen}),'stop_reason':stopped})
+                      if stopped=='authentication_prompt': break
+                  print(json.dumps({'artist_diagnostic':reports,'full_playlist_verification':False}))
+              except Exception as e:
+                  print(json.dumps({'page_error':type(e).__name__}))
+              finally:
+                  browser.close()
+          PY

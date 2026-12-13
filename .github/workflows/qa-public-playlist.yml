@@ -7,7 +7,7 @@ permissions: {}
 jobs:
   public-page-only:
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 6
     steps:
       - name: Install ordinary browser
         run: |
@@ -35,40 +35,68 @@ jobs:
                   response = page.goto(url,wait_until='domcontentloaded',timeout=20000)
                   page.wait_for_timeout(5000)
                   rows = page.locator('[data-testid="tracklist-row"]')
-                  indices = set()
+                  # Read visible public text and public track/artist links only.
+                  # No persistence or logging of names, track identifiers or page content.
+                  seen = {}
+                  conflicts = set()
+                  missing_metadata = set()
                   stopped = 'diagnostic_limit'
                   stalls = 0
                   observations = []
-                  for step in range(18):
+                  public_total = None
+                  try:
+                      # Spotify's rendered public header normally includes the song count.
+                      matches = page.get_by_text(re.compile(r'^\\d[\\d,. ]*\\s+songs?$',re.I)).all_text_contents()
+                      totals = {int(re.sub(r'[^0-9]','',m)) for m in matches if re.search(r'\\d',m)}
+                      if len(totals)==1:
+                          public_total=totals.pop()
+                  except Exception:
+                      pass
+                  for step in range(220):
                       if page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count():
                           stopped = 'authentication_prompt'
                           break
-                      # Observe actual rendered rows and the scrollable public panel only.
                       state = rows.evaluate_all("""els => {
                         const visible = els.map(e=>({e,r:e.getBoundingClientRect()})).filter(({r})=>r.width>0&&r.height>0&&r.top>110&&r.bottom<innerHeight-100);
-                        const list = visible.map(({e})=>e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'');
+                        const isVisible = e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>110&&r.bottom<innerHeight-100;};
+                        const list = visible.map(({e})=>{
+                          const links=Array.from(e.querySelectorAll('a[href]')).filter(isVisible);
+                          const track=links.find(a=>/^\\/track\\/[A-Za-z0-9]{22}(?:[?/#]|$)/.test(a.getAttribute('href')||''));
+                          const artists=links.filter(a=>/^\\/artist\\//.test(a.getAttribute('href')||'')).map(a=>a.textContent.trim()).filter(Boolean);
+                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title:track?.textContent?.trim()||'',artists};
+                        });
                         const m=visible[Math.floor(visible.length/2)];
                         let a=m?.e?.parentElement;
                         while(a && !(a.scrollHeight>a.clientHeight+10 && /auto|scroll/.test(getComputedStyle(a).overflowY))) a=a.parentElement;
                         return {list,x:m?m.r.left+m.r.width/2:null,y:m?m.r.top+m.r.height/2:null,scroll:a?Math.round(a.scrollTop):null,max:a?Math.round(a.scrollHeight-a.clientHeight):null};
                       }""")
-                      prior=len(indices)
-                      indices.update(int(v) for v in state['list'] if v and v.isdigit())
-                      observations.append({'step':step,'positions':len(indices),'scroll':state['scroll'],'max':state['max']})
-                      if len(indices)>100:
-                          stopped='more_than_100_visible_positions'
+                      prior=len(seen)
+                      for row in state['list']:
+                          v=row['position']
+                          if not v or not v.isdigit(): continue
+                          i=int(v)
+                          key=(row['id'],row['title'],tuple(row['artists']))
+                          if not all(key): missing_metadata.add(i)
+                          else: missing_metadata.discard(i)
+                          if i in seen and seen[i]!=key and all(seen[i]) and all(key): conflicts.add(i)
+                          if i not in seen or all(key): seen[i]=key
+                      if step%25==0: observations.append({'step':step,'positions':len(seen),'metadata_rows':sum(all(v) for v in seen.values()),'scroll':state['scroll'],'max':state['max']})
+                      if public_total and len(seen)>=public_total and set(seen)==set(range(1,public_total+1)):
+                          stopped='reported_total_reached'
                           break
                       if state['x'] is None:
                           stopped='no_visible_rows'
                           break
-                      stalls=stalls+1 if len(indices)==prior else 0
+                      stalls=stalls+1 if len(seen)==prior else 0
                       if stalls>=3:
                           stopped='no_visible_progress'
                           break
                       page.mouse.move(state['x'],state['y'])
                       page.mouse.wheel(0,420)
-                      page.wait_for_timeout(900)
-                  print(json.dumps({'page_http':response.status if response else None,'unique_visible_indices':len(indices),'min_index':min(indices) if indices else None,'max_index':max(indices) if indices else None,'stop_reason':stopped,'complete':False,'observations':observations}))
+                      page.wait_for_timeout(650)
+                  missing_count=(public_total-len(set(seen)&set(range(1,public_total+1)))) if public_total else None
+                  metadata_count=sum(all(v) for v in seen.values())
+                  print(json.dumps({'page_http':response.status if response else None,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'stop_reason':stopped,'complete_positions':bool(public_total and missing_count==0 and len(seen)==public_total and not conflicts),'observations':observations}))
                   # No credentials, private requests, stealth, or login-wall circumvention.
                   # Counts only; no track names, tokens, cookies, or response bodies retained.
               except Exception as e:

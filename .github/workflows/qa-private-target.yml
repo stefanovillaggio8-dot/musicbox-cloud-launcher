@@ -1,0 +1,159 @@
+name: Private target - count-only public playlist QA
+on:
+  push:
+    branches: ['qa/public-playlist-access-20261213']
+    paths: ['.github/workflows/qa-private-target.yml']
+permissions: {}
+jobs:
+  public-page-only:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 6
+    steps:
+      - name: Check that the private input is configured
+        env:
+          MB_QA_PUBLIC_PLAYLIST_URL: ${{ secrets.MB_QA_PUBLIC_PLAYLIST_URL }}
+        run: |
+          if [ -z "$MB_QA_PUBLIC_PLAYLIST_URL" ]; then
+            echo "QA target is not configured; no browser test executed."
+            exit 1
+          fi
+      - name: Install ordinary browser
+        run: |
+          python -m pip install --quiet playwright==1.51.0
+          python -m playwright install chromium
+      - name: Count positions from privately supplied public URL
+        env:
+          MB_QA_PUBLIC_PLAYLIST_URL: ${{ secrets.MB_QA_PUBLIC_PLAYLIST_URL }}
+        run: |
+          python - <<'PY'
+          import json, re, urllib.request, os
+          from urllib.parse import urlparse
+          from playwright.sync_api import sync_playwright
+          raw=os.environ.get('MB_QA_PUBLIC_PLAYLIST_URL','').strip()
+          u=urlparse(raw)
+          if u.scheme!='https' or u.netloc!='open.spotify.com' or not re.fullmatch(r'/playlist/[A-Za-z0-9]{22}/?',u.path):
+              raise SystemExit('Direct public Spotify playlist URL required')
+          url='https://open.spotify.com'+u.path.rstrip('/')
+          try:
+              with urllib.request.urlopen(url.replace('/playlist/', '/embed/playlist/'),timeout=15) as response:
+                  html = response.read(2000000).decode('utf-8',errors='replace')
+                  match = re.search(r'<script\b[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>',html,re.S)
+                  entity = json.loads(match.group(1))['props']['pageProps']['state']['data']['entity'] if match else {}
+                  print(json.dumps({'embed_http':response.status,'embed_positions':len(entity.get('trackList',[]))}))
+          except Exception as e:
+              print(json.dumps({'embed_error':type(e).__name__}))
+          with sync_playwright() as p:
+              browser = p.chromium.launch()
+              page = browser.new_page(viewport={'width':1600,'height':1100})
+              try:
+                  response = page.goto(url,wait_until='domcontentloaded',timeout=20000)
+                  page.wait_for_timeout(5000)
+                  rows = page.locator('[data-testid="tracklist-row"]')
+                  # Read visible public text and public track/artist links only.
+                  # No persistence or logging of names, track identifiers or page content.
+                  seen = {}
+                  conflicts = set()
+                  missing_metadata = set()
+                  stopped = 'diagnostic_limit'
+                  stalls = 0
+                  observations = []
+                  def reported_totals():
+                      # Count only visible public UI metadata and explicit row count attributes.
+                      candidates=page.locator('main').evaluate_all("""els => els.flatMap(m => Array.from(m.querySelectorAll('span, p, div')).filter(e => {const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=0&&r.bottom<=innerHeight&&e.textContent.length<120}).map(e=>e.innerText||''))""")
+                      totals=set()
+                      for t in candidates:
+                          for m in re.finditer(r'\b(\d[\d,.]*)\s+songs?\b',t,re.I):
+                              totals.add(int(re.sub(r'\D','',m.group(1))))
+                      return sorted(totals)
+                  initial_totals=reported_totals()
+                  public_total=initial_totals[0] if len(initial_totals)==1 else None
+                  differences={}
+                  unlinked_credits=set()
+                  albums=set()
+                  durations=set()
+                  row_diagnostics={}
+                  for step in range(220):
+                      if page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count():
+                          stopped = 'authentication_prompt'
+                          break
+                      state = rows.evaluate_all("""els => {
+                        const visible = els.map(e=>({e,r:e.getBoundingClientRect()})).filter(({r})=>r.width>0&&r.height>0&&r.top>180&&r.bottom<innerHeight-150);
+                        const inside=(a,r)=>{const b=a.getBoundingClientRect(),s=getComputedStyle(a);return b.width>0&&b.height>0&&b.top>=r.top-1&&b.bottom<=r.bottom+1&&b.left>=0&&b.right<=innerWidth&&s.visibility==='visible'};
+                        const clean=s=>(s||'').normalize('NFC').trim().replace(/\\s+/gu,' ');
+                        const list = visible.map(({e,r})=>{
+                          const links=Array.from(e.querySelectorAll('a[href]')).filter(a=>inside(a,r));
+                          const track=links.find(a=>/^\\/track\\/[A-Za-z0-9]{22}(?:[?/#]|$)/.test(a.getAttribute('href')||''));
+                          const artistLinks=links.filter(a=>/^\\/artist\\//.test(a.getAttribute('href')||''));
+                          const artists=artistLinks.map(a=>clean(a.innerText)).filter(Boolean);
+                          const artistIds=artistLinks.map(a=>a.getAttribute('href')?.split(/[?#]/)[0]||'');
+                          const album=links.find(a=>/^\\/album\\//.test(a.getAttribute('href')||''));
+                          const cells=Array.from(e.querySelectorAll('[role="gridcell"]')).filter(x=>inside(x,r));
+                          const titleCell=track?.closest('[role="gridcell"]');
+                          const title=clean(track?.innerText);
+                          const titleLines=(titleCell?.innerText||'').split('\\n').map(clean).filter(Boolean);
+                          // A row may show an unlinked credit. Preserve its exact displayed
+                          // text separately, without inventing an artist ID or splitting names.
+                          const unlinkedCredit=artistLinks.length===0&&titleLines.length===2&&titleLines[0]===title&&titleLines[1]!==title?titleLines[1]:'';
+
+                          const lastCell=cells[cells.length-1];
+                          const timeText=clean(lastCell?.innerText);
+                          const duration=(e.innerText||'').split('\\n').map(clean).filter(t=>/^\\d{1,3}:[0-5]\\d$/.test(t));
+                          const columnDuration=/^\\d{1,3}:[0-5]\\d$/.test(timeText)&&lastCell!==titleCell?timeText:'';
+                          // Never guess artist identity from a generic line of text.
+                          // Report only structure for diagnosis, not track or artist strings.
+                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title,artists,artistIds,unlinkedCredit,album:clean(album?.innerText),duration:columnDuration||(duration.length===1?duration[0]:''),artistLinkCount:artistLinks.length,durationCandidates:duration.length,explicitUnavailable:/\\b(?:unavailable|not available)\\b/i.test(e.innerText||''),artistAreaClipped:artistLinks.some(a=>a.scrollWidth>a.clientWidth+2),titleCellLineCount:titleLines.length,cellCount:cells.length,columnDurationPresent:!!columnDuration,titleCellPresent:!!titleCell};
+                        });
+                        const m=visible[Math.floor(visible.length/2)];
+                        let a=m?.e?.parentElement;
+                        while(a && !(a.scrollHeight>a.clientHeight+10 && /auto|scroll/.test(getComputedStyle(a).overflowY))) a=a.parentElement;
+                        return {list,x:m?m.r.left+m.r.width/2:null,y:m?m.r.top+m.r.height/2:null,scroll:a?Math.round(a.scrollTop):null,max:a?Math.round(a.scrollHeight-a.clientHeight):null};
+                      }""")
+                      prior=len(seen)
+                      for row in state['list']:
+                          v=row['position']
+                          if not v or not v.isdigit(): continue
+                          i=int(v)
+                          if row['album']: albums.add(i)
+                          if row['duration']: durations.add(i)
+                          if row['unlinkedCredit']: unlinked_credits.add(i)
+                          key=(row['id'],row['title'],tuple(row['artists']) if row['artists'] else (row['unlinkedCredit'],) if row['unlinkedCredit'] else (),tuple(row['artistIds']) if row['artistIds'] else ('displayed-credit-only',) if row['unlinkedCredit'] else ())
+                          if not all(key) or not row['duration']:
+                              row_diagnostics.setdefault(i,[]).append({'track_id_present':bool(row['id']),'title_present':bool(row['title']),'artist_links':row['artistLinkCount'],'artist_names':len(row['artists']),'duration_candidates':row['durationCandidates'],'explicit_unavailable_text':row['explicitUnavailable'],'artist_area_clipped':row['artistAreaClipped'],'title_cell_line_count':row['titleCellLineCount'],'cell_count':row['cellCount'],'column_duration_present':row['columnDurationPresent'],'title_cell_present':row['titleCellPresent']})
+                          if not all(key): missing_metadata.add(i)
+                          else: missing_metadata.discard(i)
+                          if i in seen and seen[i]!=key and all(seen[i]) and all(key):
+                              conflicts.add(i)
+                              differences.setdefault(i,set()).update(name for name,old,new in zip(('id','title','artists','artistIds'),seen[i],key) if old!=new)
+                          if i not in seen or all(key): seen[i]=key
+                      if step%25==0: observations.append({'step':step,'positions':len(seen),'metadata_rows':sum(all(v) for v in seen.values()),'scroll':state['scroll'],'max':state['max']})
+                      if public_total and len(seen)>=public_total and set(seen)==set(range(1,public_total+1)):
+                          stopped='reported_total_reached'
+                          break
+                      if state['x'] is None:
+                          stopped='no_visible_rows'
+                          break
+                      stalls=stalls+1 if len(seen)==prior else 0
+                      if stalls>=3:
+                          stopped='no_visible_progress'
+                          break
+                      page.mouse.move(state['x'],state['y'])
+                      page.mouse.wheel(0,420)
+                      page.wait_for_timeout(650)
+                  # Read the header again from a fresh, ordinary page load. A changed
+                  # total fails the check; equal totals alone do not prove an immutable revision.
+                  end_totals=[]
+                  if stopped!='authentication_prompt':
+                      page.reload(wait_until='domcontentloaded',timeout=20000)
+                      page.wait_for_timeout(5000)
+                      end_totals=reported_totals()
+                  missing_count=(public_total-len(set(seen)&set(range(1,public_total+1)))) if public_total else None
+                  metadata_count=sum(all(v) for v in seen.values())
+                  incomplete={str(i):row_diagnostics.get(i,[])[:5] for i,k in seen.items() if not all(k) or i not in durations}
+                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'unlinked_display_credit_positions':sorted(unlinked_credits),'album_rows':len(albums),'duration_rows':len(durations),'incomplete_rows':incomplete,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total and len(albums)==public_total and len(durations)==public_total),'revision_proof':False,'observations':observations}))
+                  # No credentials, private requests, stealth, or login-wall circumvention.
+                  # Counts only; no track names, tokens, cookies, or response bodies retained.
+              except Exception as e:
+                  print(json.dumps({'page_error':type(e).__name__}))
+              finally:
+                  browser.close()
+          PY

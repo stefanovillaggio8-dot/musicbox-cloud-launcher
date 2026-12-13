@@ -43,15 +43,17 @@ jobs:
                   stopped = 'diagnostic_limit'
                   stalls = 0
                   observations = []
-                  public_total = None
-                  try:
-                      # Spotify's rendered public header normally includes the song count.
-                      matches = page.get_by_text(re.compile(r'^\\d[\\d,. ]*\\s+songs?$',re.I)).all_text_contents()
-                      totals = {int(re.sub(r'[^0-9]','',m)) for m in matches if re.search(r'\\d',m)}
-                      if len(totals)==1:
-                          public_total=totals.pop()
-                  except Exception:
-                      pass
+                  def reported_totals():
+                      # Count only visible public UI metadata and explicit row count attributes.
+                      candidates=page.locator('main').evaluate_all("""els => els.flatMap(m => Array.from(m.querySelectorAll('span, p, div')).filter(e => {const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&r.top>=0&&r.bottom<=innerHeight&&e.textContent.length<120}).map(e=>e.innerText||''))""")
+                      totals=set()
+                      for t in candidates:
+                          for m in re.finditer(r'\b(\d[\d,.]*)\s+songs?\b',t,re.I):
+                              totals.add(int(re.sub(r'\D','',m.group(1))))
+                      return sorted(totals)
+                  initial_totals=reported_totals()
+                  public_total=initial_totals[0] if len(initial_totals)==1 else None
+                  differences={}
                   for step in range(220):
                       if page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count():
                           stopped = 'authentication_prompt'
@@ -78,7 +80,9 @@ jobs:
                           key=(row['id'],row['title'],tuple(row['artists']))
                           if not all(key): missing_metadata.add(i)
                           else: missing_metadata.discard(i)
-                          if i in seen and seen[i]!=key and all(seen[i]) and all(key): conflicts.add(i)
+                          if i in seen and seen[i]!=key and all(seen[i]) and all(key):
+                              conflicts.add(i)
+                              differences.setdefault(i,set()).update(name for name,old,new in zip(('id','title','artists'),seen[i],key) if old!=new)
                           if i not in seen or all(key): seen[i]=key
                       if step%25==0: observations.append({'step':step,'positions':len(seen),'metadata_rows':sum(all(v) for v in seen.values()),'scroll':state['scroll'],'max':state['max']})
                       if public_total and len(seen)>=public_total and set(seen)==set(range(1,public_total+1)):
@@ -94,9 +98,16 @@ jobs:
                       page.mouse.move(state['x'],state['y'])
                       page.mouse.wheel(0,420)
                       page.wait_for_timeout(650)
+                  # Read the header again from a fresh, ordinary page load. A changed
+                  # total fails the check; equal totals alone do not prove an immutable revision.
+                  end_totals=[]
+                  if stopped!='authentication_prompt':
+                      page.reload(wait_until='domcontentloaded',timeout=20000)
+                      page.wait_for_timeout(5000)
+                      end_totals=reported_totals()
                   missing_count=(public_total-len(set(seen)&set(range(1,public_total+1)))) if public_total else None
                   metadata_count=sum(all(v) for v in seen.values())
-                  print(json.dumps({'page_http':response.status if response else None,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'stop_reason':stopped,'complete_positions':bool(public_total and missing_count==0 and len(seen)==public_total and not conflicts),'observations':observations}))
+                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total),'revision_proof':False,'observations':observations}))
                   # No credentials, private requests, stealth, or login-wall circumvention.
                   # Counts only; no track names, tokens, cookies, or response bodies retained.
               except Exception as e:

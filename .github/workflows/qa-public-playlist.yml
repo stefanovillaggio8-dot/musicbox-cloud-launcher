@@ -56,6 +56,7 @@ jobs:
                   differences={}
                   albums=set()
                   durations=set()
+                  row_diagnostics={}
                   for step in range(220):
                       if page.get_by_role('dialog').filter(has_text=re.compile('log in|sign up|sign in',re.I)).count() or page.get_by_text(re.compile('log in to continue|log in to see more|sign up to continue',re.I)).count():
                           stopped = 'authentication_prompt'
@@ -72,7 +73,7 @@ jobs:
                           const artistIds=artistLinks.map(a=>a.getAttribute('href')?.split(/[?#]/)[0]||'');
                           const album=links.find(a=>/^\\/album\\//.test(a.getAttribute('href')||''));
                           const duration=(e.innerText||'').split('\\n').map(clean).filter(t=>/^\\d{1,3}:[0-5]\\d$/.test(t));
-                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title:clean(track?.innerText),artists,artistIds,album:clean(album?.innerText),duration:duration.length===1?duration[0]:''};
+                          return {position:e.getAttribute('aria-rowindex')||e.querySelector('[aria-colindex="1"]')?.textContent?.trim()||'',id:track?.getAttribute('href')?.split(/[?#]/)[0]||'',title:clean(track?.innerText),artists,artistIds,album:clean(album?.innerText),duration:duration.length===1?duration[0]:'',artistLinkCount:artistLinks.length,durationCandidates:duration.length,explicitUnavailable:/\\b(?:unavailable|not available)\\b/i.test(e.innerText||''),artistAreaClipped:artistLinks.some(a=>a.scrollWidth>a.clientWidth+2)};
                         });
                         const m=visible[Math.floor(visible.length/2)];
                         let a=m?.e?.parentElement;
@@ -87,6 +88,8 @@ jobs:
                           if row['album']: albums.add(i)
                           if row['duration']: durations.add(i)
                           key=(row['id'],row['title'],tuple(row['artists']),tuple(row['artistIds']))
+                          if not all(key) or not row['duration']:
+                              row_diagnostics.setdefault(i,[]).append({'track_id_present':bool(row['id']),'title_present':bool(row['title']),'artist_links':row['artistLinkCount'],'artist_names':len(row['artists']),'duration_candidates':row['durationCandidates'],'explicit_unavailable_text':row['explicitUnavailable'],'artist_area_clipped':row['artistAreaClipped']})
                           if not all(key): missing_metadata.add(i)
                           else: missing_metadata.discard(i)
                           if i in seen and seen[i]!=key and all(seen[i]) and all(key):
@@ -116,7 +119,8 @@ jobs:
                       end_totals=reported_totals()
                   missing_count=(public_total-len(set(seen)&set(range(1,public_total+1)))) if public_total else None
                   metadata_count=sum(all(v) for v in seen.values())
-                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'album_rows':len(albums),'duration_rows':len(durations),'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total),'revision_proof':False,'observations':observations}))
+                  incomplete={str(i):row_diagnostics.get(i,[])[:5] for i,k in seen.items() if not all(k) or i not in durations}
+                  print(json.dumps({'page_http':response.status if response else None,'initial_total_candidates':initial_totals,'end_total_candidates':end_totals,'reported_total':public_total,'unique_visible_indices':len(seen),'min_index':min(seen) if seen else None,'max_index':max(seen) if seen else None,'metadata_rows':metadata_count,'album_rows':len(albums),'duration_rows':len(durations),'incomplete_rows':incomplete,'missing_positions':missing_count,'conflicting_positions':len(conflicts),'conflict_fields':{str(k):sorted(v) for k,v in differences.items()},'stop_reason':stopped,'complete_positions':bool(public_total and initial_totals==end_totals and missing_count==0 and len(seen)==public_total and not conflicts and metadata_count==public_total),'revision_proof':False,'observations':observations}))
                   # No credentials, private requests, stealth, or login-wall circumvention.
                   # Counts only; no track names, tokens, cookies, or response bodies retained.
               except Exception as e:
